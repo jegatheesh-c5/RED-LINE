@@ -1,539 +1,307 @@
-# Red Line (attendguard)
+# RED-LINE
+# 🛡️ AttendGuard
 
-![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)
-![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)
-![Tests: 50/50 passing](https://img.shields.io/badge/tests-50%2F50-passing-orange.svg)
-![Ruff: clean](https://img.shields.io/badge/ruff-clean-blue.svg)
-![myPy: clean](https://img.shields.io/badge/mypy-clean-brightgreen.svg)
+**Offline-first Smart Attendance & Defaulter Alert Engine**
 
-## Offline-first Smart Attendance & Defaulter Alert Engine
+AttendGuard complements institutional ERPs (such as DigiCampus) by automating pre-exam attendance audits and early-warning interventions. It ingests date-stamped attendance CSV exports, classifies every student into a risk tier, computes exactly how many classes they can still skip (or must attend to recover), detects long-leave streaks and sudden drops, and sends deduplicated alerts via simulated SMS logs or live push notifications through [ntfy.sh](https://ntfy.sh).
 
-**Red Line** is an offline-first smart attendance tracking and defaulter alert engine designed for educational institutions. It processes CSV attendance data, computes risk tiers using pure Fraction mathematics, generates alerts for students at risk, and provides comprehensive reporting—all without requiring an internet connection.
+It ships with both a **CLI** and a **desktop GUI**, and both use the same core logic.
 
-The application is architected with a **Model-View-Presenter (MVP)** pattern, ensuring separation of concerns, testability, and maintainability. All domain logic resides in the service layer, while the GUI provides a modern desktop interface using Tkinter + ttk.
+> Built as a team project for the Value Added Course on agent harnesses, opencode and SDLC.
 
 ---
 
-## 📋 Table of Contents
+## ✨ Features
 
-- [Project Philosophy](#project-philosophy)
-- [Key Features](#key-features)
-- [Installation](#installation)
-- [CLI Usage](#cli-usage)
-- [GUI Usage](#gui-usage)
-- [Architecture](#architecture)
-- [Testing](#testing)
-- [Development](#development)
-- [Privacy & Ethics](#privacy--ethics)
-- [License](#license)
+- **Fast audits**: aggregates overall and subject-wise attendance for ~300k rows in about a second, using only the standard library.
+- **Risk tiers** (configurable):
 
----
+  | Tier | Attendance |
+  |---|---|
+  | 🟢 `SAFE` | ≥ 75% |
+  | 🟡 `WARNING` | ≥ 65% and < 75% |
+  | 🔴 `CRITICAL` | < 65% |
 
-## 📜 Project Philosophy
-
-Red Line is built on three core principles:
-
-1. **Offline-First**: The application works fully offline. Network connectivity is only used by the optional ntfy notifier, and even then, it's opt-in.
-2. **Fraction-Precise Mathematics**: All percentage computations use `fractions.Fraction` to eliminate floating-point precision bugs. Boundary comparisons use `Fraction(a * 100, b)` rather than `a / b >= 0.75`.
-3. **Privacy-First**: Student data is never stored in the cloud. Topics are unguessable (HMAC-SHA256-based), and phone numbers are masked by default.
-
-> **Never use floats for tier or boundary decisions.** All tier thresholds, bunks calculation, recovery calculation, and sudden drop comparison use `fractions.Fraction` or integer math.
+- **Exact recovery math**: "safe bunks remaining" and "consecutive classes needed to reach 75%".
+- **Early-warning detection**
+  - Long-leave streaks of **≥ 3 consecutive working days** absent
+  - Sudden drops (percentage-point drop or tier downgrade over a rolling window)
+- **Deduplicated alerts**: the same alert is never sent twice, and a re-run of the same CSV creates no duplicates. Escalations and cooldowns re-alert.
+- **Pluggable notifiers**: console (dry run), simulated SMS log, live `ntfy.sh` push.
+- **Offline-first**: failed sends are queued in an outbox and flushed later.
+- **What-if simulator**: project the percentage if a student attends N and skips M classes.
+- **Reports**: table, JSON, CSV and HTML.
+- **Desktop GUI** (Tkinter): dashboard, charts, student drill-down, alert preview, export, light/dark theme.
+- **Zero runtime dependencies**: Python standard library only.
 
 ---
 
-## ✨ Key Features
+## 📐 How the numbers work
 
-### Attendance Analysis
+Let **A** = classes attended, **T** = classes held, **p** = threshold (default 0.75).
 
-- **Per-student, per-subject attendance breakdown** with percentage, tier, bunks remaining, and recovery classes needed
-- **Overall weighted percentage** = Σ attended / Σ total (not mean of subject percentages)
-- **Risk tier determination**: SAFE (≥75%), WARNING (65–75%), CRITICAL (<65%)
-- **Safe bunks remaining**: floor((4A−3T)/3) at 75% threshold
-- **Recovery classes**: 3T−4A at 75% threshold
+| Quantity | Formula | At p = 75% |
+|---|---|---|
+| Percentage | `A / T × 100` | |
+| Safe bunks remaining | `max(0, floor(A/p − T))` | `floor((4A − 3T) / 3)` |
+| Classes to recover | `ceil((pT − A) / (1 − p))` if below p, else 0 | `3T − 4A` |
+| Overall % | `ΣA / ΣT` across subjects | not the average of subject %s |
 
-### Alert Engine
+Worked examples:
+- A = 45, T = 56 → 80.36% → **4 safe bunks** (45/60 = 75.0%)
+- A = 30, T = 42 → 71.43% → attend **6 consecutive classes** (36/48 = 75.0%)
 
-Four alert types with priorities:
+Design decisions:
+- All tier and boundary decisions use exact `Fraction` arithmetic, never floats, so a student at 74.96% is never shown as "75.0%" and classed SAFE. Rounding is for display only.
+- A student's tier is the worst of their overall tier and every subject tier.
+- `T = 0` yields `NO_DATA`, never a division error.
+- Status codes: `P` present, `A` absent, `OD` on-duty (counts as present), `ML` medical leave (configurable, excluded by default).
 
-| Alert Type | Priority | Trigger |
-|------------|----------|---------|
-| `LONG_LEAVE` | high | Consecutive absent days ≥ 3 |
-| `SUDDEN_DROP` | medium | Overall % drop ≥ 5pp or tier downgrade |
-| `TIER_WARNING` | low | Percentage in WARNING range (65–75%) |
-| `TIER_CRITICAL` | high | Percentage in CRITICAL range (<65%) |
+---
 
-- **Fingerprint dedupe**: HMAC-SHA256(ATTENDGUARD_SECRET, `student_id|alert_type|trigger_details`) ensures idempotent re-runs
-- **Cooldown**: 7-day default before re-alerting same student
-- **Escalation**: Worse tier or longer streak triggers new alert
+## 🚀 Quick start
 
-### Reporting
-
-- **Class-wide audit tables** sorted by risk (worst first)
-- **Summary cards**: student counts, class average, tier distribution
-- **Export**: CSV, JSON, HTML formats
-- **Print-ready HTML**: opens in default browser
-
-### CLI Commands (11 subcommands)
-
-| Command | Description |
-|---------|-------------|
-| `attendguard init` | Create config and sample templates |
-| `attendguard validate FILE` | Validate CSV attendance export |
-| `attendguard audit FILE` | Class-wide attendance audit table |
-| `attendguard student FILE STUDENT_ID` | Per-student breakdown |
-| `attendguard scan FILE` | Run alert engine (proposed alerts only) |
-| `attendguard alerts send FILE` | Send pending alerts (dry-run by default) |
-| `attendguard alerts flush` | Flush outbox of failed sends |
-| `attendguard alerts history [--student ID]` | Show sent alerts history |
-| `attendguard simulate FILE STUDENT_ID --attend N --skip M` | What-if projection |
-| `attendguard demo` | Generate seeded synthetic data with edge cases |
-| `attendguard topic STUDENT_ID` | Look up student's unguessable topic subscription |
-
-### GUI Features
-
-| Feature | Description |
-|---------|-------------|
-| **Model-View-Presenter** | Views thin, presenter owns app state, tests no display |
-| **Worker Threading** | UI never freezes; loading/auditing/sending on worker thread |
-| **Dry-run Default** | Alerts dry-run by default; live send requires confirmation |
-| **Accessibility** | Logical tab order, keyboard-only operation, tier by text+color |
-| **Canvas Charts** | Donut/bar/trend charts drawn on Tkinter Canvas (no matplotlib) |
-| **Settings Dialog** | Thresholds, streak length, cooldown, theme, font size |
-| **PII Minimization** | Phone numbers masked unless "Show contact details" enabled |
-| **Empty States** | Descriptive messages with primary action buttons |
-
-### Entry Points
+**Requirements:** Python 3.11+. For the GUI on Linux, you may need Tkinter:
 
 ```bash
-attendguard gui [--file PATH] [--theme light|dark]
-python3 -m attendguard.gui
+sudo apt install python3-tk
 ```
 
----
-
-## 🛠 Installation
-
-### Requirements
-
-- Python 3.11+
-- `pytest`, `ruff`, `mypy`, `pytest-cov` (development dependencies)
-- `python3-tk` (for GUI; `sudo apt install python3-tk` on Debian/Ubuntu)
-
-### From PyPI (when published)
-
 ```bash
-pip install attendguard
-```
-
-### From Source
-
-```bash
-git clone https://github.com/your-org/attendguard.git
+git clone <your-repo-url>
 cd attendguard
+
+# optional: install as a command
 pip install -e .
+
+# generate fake demo data (safe to share, includes planted edge cases)
+python3 -m attendguard demo --out sample.csv
+
+# run the audit
+python3 -m attendguard audit sample.csv
 ```
 
-### Verify Installation
+---
+
+## 💻 CLI usage
 
 ```bash
-attendguard --help
 python3 -m attendguard --help
 ```
 
----
+| Command | Purpose |
+|---|---|
+| `init` | Create config, sample templates and the `.attendguard/` state folder |
+| `validate FILE` | Check a CSV for missing columns, bad dates, unknown status codes, duplicates |
+| `audit FILE` | Class-wide table sorted by risk, with bunks and recovery numbers |
+| `student FILE ID` | Per-subject breakdown and trend for one student |
+| `scan FILE` | Show the alerts that would fire (sends nothing) |
+| `alerts send FILE` | Dispatch alerts (dry run by default) |
+| `alerts flush` | Resend queued alerts from the offline outbox |
+| `alerts history` | View past alerts |
+| `simulate FILE ID --attend N --skip M` | What-if projection |
+| `demo --out FILE` | Generate synthetic data |
+| `gui` | Launch the desktop GUI |
 
-## 💻 CLI Usage
-
-### Basic Workflow
-
-```bash
-# 1. Initialize config
-attendguard init --path ./attendguard.toml
-
-# 2. Validate a CSV file
-attendguard validate attendance.csv
-
-# 3. Run audit
-attendguard audit attendance.csv
-
-# 4. Check specific student
-attendguard student attendance.csv S001
-
-# 5. Scan for alerts
-attendguard scan attendance.csv
-
-# 6. Send alerts (dry-run first)
-attendguard alerts send attendance.csv
-
-# 7. Actually send (live confirmation required)
-attendguard alerts send attendance.csv --send
-
-# 8. Simulate what-if scenarios
-attendguard simulate attendance.csv S001 --attend 5 --skip 2
-
-# 9. Generate demo data
-attendguard demo --students 20 --days 60
-
-# 10. Look up student topic
-attendguard topic S001
-```
-
-### Command Details
-
-#### `attendguard audit`
+Examples:
 
 ```bash
-attendguard audit attendance.csv \
-  --subject MATH101 \
-  --tier WARNING \
-  --threshold 75 \
-  --format table \
-  --out report.txt
+# audit only critical students, export as HTML
+python3 -m attendguard audit sample.csv --tier CRITICAL --format html --out report.html
+
+# preview alerts, then write simulated SMS to logs/sms.log
+python3 -m attendguard scan sample.csv
+python3 -m attendguard alerts send sample.csv --channel sms-log --send
+
+# run the same command again: zero new alerts (deduplication)
+python3 -m attendguard alerts send sample.csv --channel sms-log --send
 ```
 
-#### `attendguard student`
-
-```bash
-attendguard student attendance.csv S001
-# Output:
-# Student: Alice (S001)
-# Overall: 2/3 (WARNING)
-#   MATH101: 2/3 = 66.7% (WARNING) - Bunks: 0, Recovery: 1
-```
-
-#### `attendguard simulate`
-
-```bash
-attendguard simulate attendance.csv S001 --attend 5 --skip 2
-# Output:
-# Simulating for student S001: attend +5, skip +2
-# Current: 2/3 (WARNING)
-# Projected: 7/5 (WARNING) (change: 11/15)
-```
-
-#### `attendguard topic`
-
-```bash
-attendguard topic S001
-# Output: attendguard-7c5cddf266a9473d (first 16 hex of HMAC-SHA256)
-```
+**Exit codes:** `0` ok · `1` validation failure · `2` defaulters found (with `--fail-on-critical`) · `3` runtime or config error.
 
 ---
 
-## 🖥 GUI Usage
-
-### Launching
+## 🖥️ GUI
 
 ```bash
-attendguard gui
-# or
-python3 -m attendguard.gui
+python3 -m attendguard gui --file sample.csv
 ```
 
-### With Options
+- **Dashboard**: tier cards, donut and histogram charts, searchable and sortable student table
+- **Student panel**: subject breakdown, trend chart with 75% and 65% reference lines, what-if simulator
+- **Alerts**: preview, dry run by default, live send requires typing `SEND`
+- **History**, **export**, **settings**, light/dark theme, keyboard shortcuts
 
-```bash
-attendguard gui --file attendance.csv --theme dark
-```
-
-### Interface Overview
-
-| Section | Description |
-|---------|-------------|
-| **Menu Bar** | File: Open CSV, Recent, Export, Quit • View: Theme, Refresh • Tools: Settings, Demo • Help: About, Shortcuts |
-| **Toolbar** | Quick access to Open, Demo, Alerts, Export |
-| **Navigation Panel** | Dashboard / Students / Alerts / History / Settings |
-| **Status Bar** | Last load timestamp, current operation status |
-| **Central Panel** | Dynamic view based on navigation selection |
-
-### Dashboard View
-
-- **Summary cards**: Students count, class average, SAFE/WARNING/CRITICAL counts
-- **Tier donut chart**: Distribution of students across tiers
-- **Overall % histogram**: Per-subject attendance percentages with tier-colored bars
-- **Student table**: ID, name, overall %, worst subject, tier badge, bunks, recovery
-- **Filters**: Search, tier filter, subject filter
-
-### Student Panel
-
-- **Per-subject table**: Attended/total, %, tier, bunks/recovery
-- **Trend chart**: Attendance progression with 75% and 65% reference lines
-- **What-If simulator**: Two spinboxes (attend N, skip M) updating projected % and tier live
-- **Past alerts**: History of alerts sent for this student
-- **Send alerts**: Button to send alerts for this specific student
-
-### Settings Dialog
-
-- **Thresholds**: Warn (default 65%), Safe (default 75%), validated: 0 < warn < safe ≤ 100
-- **Streak length**: Leave streak minimum days (default 3)
-- **Drop sensitivity**: Sudden drop pp threshold (default 5)
-- **NTFY server**: URL for remote notification
-- **Alert cooldown**: Days before re-alert (default 7)
-- **Theme**: Light / Dark
-- **Font size**: 8–24pt scalable
-- **Show contact details**: Toggle phone number visibility
-- **ATTENDGUARD_SECRET warning**: Shown when Live mode selected without env var
-
-### Keyboard Shortcuts
-
-| Shortcut | Action |
-|----------|--------|
-| `Ctrl+O` | Open CSV file |
-| `Ctrl+D` | Generate demo data |
-| `F5` | Refresh current view |
-| `Esc` | Close open dialogs/menus |
-| `Tab` | Navigate focusable elements |
-| `Ctrl+S` | Save settings |
+All heavy work runs on background threads, so the UI never freezes.
 
 ---
 
-## 🏗 Architecture
+## 📄 Input format
 
-### Module Diagram
+Long-format CSV, one row per student per class period:
+
+| Column | Required | Example |
+|---|---|---|
+| `date` | ✅ | `2026-11-03` |
+| `period` | ✅ | `3` |
+| `subject_code` | ✅ | `CS3401` |
+| `subject_name` | ✅ | `Data Structures` |
+| `student_id` | ✅ | `22AD014` |
+| `student_name` | ✅ | `Student Name` |
+| `status` | ✅ | `P` / `A` / `OD` / `ML` |
+| `phone`, `class_section`, `advisor_name`, `advisor_contact` | optional | |
+
+ERP exports use different column names and date formats. Map them in `attendguard.toml` instead of changing code:
+
+```toml
+[columns]
+date = "Att_Date"
+student_id = "Reg No"
+status = "Attendance"
+# ...
+
+[thresholds]
+safe = 75
+warning = 65
+
+[alerts]
+leave_streak_days = 3
+drop_points = 5
+cooldown_days = 7
+```
+
+Run `validate` before `audit`. Bad rows are reported with row numbers and never silently dropped.
+
+---
+
+## 🔔 Alerts and notifiers
+
+| Alert type | Trigger |
+|---|---|
+| `LONG_LEAVE` | ≥ 3 consecutive working days absent (weekends and holidays don't break or count) |
+| `SUDDEN_DROP` | Overall % falls ≥ 5 points over 7 days, or tier downgrade |
+| `TIER_WARNING` / `TIER_CRITICAL` | Student enters that tier |
+
+| Channel | Behavior |
+|---|---|
+| `console` | Prints alerts (default dry run) |
+| `sms-log` | Appends simulated SMS to `logs/sms.log` (phone numbers masked) |
+| `ntfy` | HTTP push to `ntfy.sh` or a self-hosted server, with timeout and retry |
+
+**Safety defaults**
+- Nothing is sent live unless you pass `--send` (CLI) or confirm in the GUI.
+- If the network is down, alerts go to the outbox and are flushed later.
+- Deduplication state lives in SQLite (`.attendguard/state.db`).
+
+### ntfy setup
+
+```bash
+export ATTENDGUARD_SECRET="a-long-random-string"   # never commit this
+python3 -m attendguard alerts send sample.csv --channel ntfy --send
+```
+
+Each student gets an unguessable topic derived with HMAC-SHA256 from their ID and your secret. Anyone who knows a public ntfy topic name can read it, so the messages carry minimal personal data, and you can point to a self-hosted ntfy server instead.
+
+---
+
+## 🧱 Architecture
+
+```
+cli.py ─────┐
+            ├──► service.py  (pure facade, no printing/argparse)
+gui/ ───────┘        │
+                     ▼
+     calc · ingest · analytics · alerts · state · notifiers
+```
 
 ```
 attendguard/
-├── cli.py              # argparse wiring; delegates to service
-├── config.py           # TOML loading (tomllib), defaults, validation
-├── ingest.py           # streaming CSV reader, column mapping, validation
-├── models.py           # dataclasses: Session, Record, Student, SubjectStats, Alert
-├── calc.py             # pure Fraction math: pct, tier, bunks, recovery
-├── analytics.py        # aggregation, streaks, drops, trends
-├── alerts.py           # alert generation, templates, priorities
-├── state.py            # SQLite dedupe, outbox, history
-├── notifiers/          # base.py, console.py, smslog.py, ntfy.py
-├── reports.py          # table/json/csv/html renderers
-├── demo.py             # synthetic data generator
-├── service.py          # facade of pure functions, no printing/argparse
-├── gui/                # Model-View-Presenter GUI (Tkinter)
-│   ├── app.py          # entry: attendguard gui
-│   ├── controller.py   # MVP presenter: events, jobs, owns app state (NO widgets)
-│   ├── jobs.py         # ThreadPool + queue bridge; cancellable; progress callbacks
-│   ├── models.py       # view-models (dataclasses) built from service results
-│   ├── views/          # main_window, dashboard, student_panel, alerts_panel,
-│   │                   history_panel, settings_dialog, widgets
-│   ├── charts.py       # Canvas-drawn donut/bar/trend charts (no matplotlib)
-│   ├── theme.py        # light/dark palettes, tier colors, fonts, spacing
-│   └── i18n.py         # string table (English now; structure ready for Tamil/other)
-├── scripts/            # benchmark script
-└── pyproject.toml
+  cli.py          # argparse wiring; delegates to service
+  config.py       # TOML loading (tomllib), defaults, validation
+  ingest.py       # streaming CSV reader, column mapping, validation
+  models.py       # dataclasses: Session, Record, Student, SubjectStats, Alert
+  calc.py         # pure Fraction math: pct, tier, bunks, recovery
+  analytics.py    # aggregation, streaks, drops, trends
+  alerts.py       # alert generation, templates, priorities
+  state.py        # SQLite dedupe, outbox, history
+  notifiers/      # base.py, console.py, smslog.py, ntfy.py
+  reports.py      # table/json/csv/html renderers
+  demo.py         # synthetic data generator
+  service.py      # facade of pure functions, no printing/argparse
+  gui/            # Model-View-Presenter GUI (Tkinter)
+    app.py        # entry: attendguard gui
+    controller.py # presenter: events, jobs, app state (no widgets)
+    jobs.py       # thread pool + queue bridge; cancellable; progress
+    models.py     # view-models built from service results
+    views/        # main_window, dashboard, student_panel, alerts_panel,
+                  # history_panel, settings_dialog, widgets
+    charts.py     # Canvas-drawn donut/bar/trend charts (no matplotlib)
+    theme.py      # light/dark palettes, tier colors, fonts, spacing
+    i18n.py       # string table (English now; ready for Tamil/other)
+tests/            # test_calc, test_ingest, test_reports, test_analytics
+docs/             # PRD, ARCHITECTURE, TEST_PLAN, ROADMAP, GUI_* docs
+AGENTS.md         # project rules for future agent sessions
+pyproject.toml  README.md  CHANGELOG.md
 ```
 
-### Data Flow
-
-```
-CSV File
-  │
-  │   load_dataset()
-  ▼
-attendguard.service
-  │   validate(), audit(), etc.
-  ▼
-dataclasses/dicts
-  │
-  │   service → controller → views
-  ▼
-Tkinter Window
-  │   (progress bar during load)
-  │   (table, charts, panels)
-  │   (user interacts)
-  │   (queue callbacks from worker thread)
-  □
-attendguard.service   (e.g., scan_alerts, simulate, send_alerts)
-  │
-  │   results → UI update
-  ▼
-User sees results
-```
-
-### Key Design Decisions
-
-| Decision | Rationale |
-|----------|-----------|
-| **Fraction math** | Prevents precision bugs where 74.999... could round to 75.0 and incorrectly classify a student as SAFE |
-| **MVP pattern** | Presenter fully unit-testable without a display; views are thin and dumb; GUI can be redesigned without touching domain logic |
-| **Worker threading** | UI never freezes; user can cancel mid-operation; smooth UX on large files |
-| **Offline-first** | Safe default; network only on explicit ntfy send; live sending is opt-in with consent |
-| **Dry-run default** | Prevents accidental live notifications; user explicitly opts into live mode |
-| **Tier by text and color** | Accessibility: color blindness, projected screens, printed reports may not convey color correctly |
-| **PII minimization** | Phone numbers masked by default; optional "Show contact details" toggle |
-| **ATTENDGUARD_SECRET from env** | Never stored; clear warning if missing in Live mode; topics are unguessable |
+**Key rules:** pure logic (`calc`, `analytics`) does no I/O; the GUI contains no domain logic and calls only `service.py`; the CLI and GUI share the same dedupe state.
 
 ---
 
-## 🧪 Testing
-
-### Test Suite
+## ✅ Testing and quality
 
 ```bash
-# Run all tests
-pytest tests/ -v --tb=short
+pip install pytest pytest-cov ruff mypy
 
-# With coverage
-pytest tests/ --cov=attendguard.calc --cov=attendguard.analytics --cov=attendguard.alerts --cov=attendguard.service --cov=attendguard.controller
-
-# Benchmark
-python3 scripts/bench.py 300000  # must be < 1.5s for 300k rows
+pytest -q                       # unit tests
+pytest --cov=attendguard        # coverage
+ruff check .                    # lint
+mypy attendguard                # type check
+python3 scripts/bench.py        # performance benchmark
 ```
 
-### Test Coverage
-
-- **50 tests passing** across `test_calc.py`, `test_ingest.py`, `test_reports.py`, `test_analytics.py`
-- **≥90% coverage** on `attendguard.service`, `attendguard.controller`, `attendguard.models`
-- **Benchmark**: 300k rows, time ingest + audit, must be < 1.5 seconds
-
-### Quality Gates
-
-```bash
-pytest tests/                              # all tests pass
-ruff check attendguard/ tests/             # clean
-mypy attendguard/                          # clean (2 pre-existing config.py stub errors)
-scripts/bench.py 300000                    # < 1.5s
-```
+Test highlights: exact boundaries (65 / 75 / 74.99), `T = 0`, property tests (after attending `y` classes the student is ≥ 75%, after `y−1` they are not), streaks across weekends and holidays, dedupe idempotency, outbox flush after a simulated network failure, malformed CSV, BOM handling, and column remapping.
 
 ---
 
-## 👨‍💻 Development
+## 🔒 Privacy and security
 
-### Conventional Commits
-
-All changes should use conventional commit messages:
-
-```
-feat: add GUI drag-and-drop import
-fix: correct Fraction comparison in calc.py
-docs: update ROADMAP.md with GUI milestones
-refactor: extract alert engine into service layer
-style: format code with ruff
-test: add test for sudden drop tier downgrade
-```
-
-### Project Commands
-
-```bash
-# Lint
-ruff check attendguard/ tests/
-
-# Type check
-mypy attendguard/
-
-# Test
-pytest tests/ -v --tb=short
-
-# Full test with coverage
-pytest tests/ --cov=attendguard.calc --cov=attendguard.analytics --cov=attendguard.alerts --cov=attendguard.service --cov=attendguard.controller
-
-# Benchmark
-python3 scripts/bench.py 300000
-
-# Convention commit
-git commit -m "feat: add new GUI feature"
-```
-
-### Adding New GUI Milestones
-
-The roadmap uses a 10-milestone CLI checklist plus GUI milestones G1-G10:
-
-```
-M1-M8: Full CLI implementation (complete)
-G1: Service layer (complete)
-G2: Shell and threading (in progress)
-G3: Import and validation
-G4: Dashboard
-G5: Student panel
-G6: Alerts
-G7: Reports and export
-G8: Settings and polish
-G9: Quality
-G10: Packaging and docs
-```
-
-### GUI Development Guidelines
-
-- **No domain logic in the GUI**: all tier/fraction/decision math lives in `attendguard.service`
-- **Worker threading**: UI never freezes; loading/auditing/sending on worker thread
-- **Dry-run default**: alerts dry-run by default; live send requires confirmation dialog
-- **PII minimization**: phone numbers masked in all views unless Settings → "Show contact details"
-- **Tier shown by text and color**: never color alone
-- **ATTENDGUARD_SECRET**: read from environment only, never stored; clear warning if missing in Live mode
+- Use **synthetic data** for demos and development. Never commit real student data.
+- Phone numbers are masked in logs and views.
+- Secrets (`ATTENDGUARD_SECRET`) come from environment variables only.
+- Suggested `.gitignore` entries: `sample.csv`, `*.csv`, `logs/`, `.attendguard/`, `report.html`, `__pycache__/`.
+- Live alerts are opt-in. Dry run is always the default.
+- If used with real data, get institutional approval and follow your college's data-protection rules.
 
 ---
 
-## 📜 Privacy & Ethics
+## ⚠️ Limitations
 
-### Data Handling
+- Assumes a long-format CSV; other export shapes need a column mapping or an adapter.
+- Alerts reach students only if they subscribe to their ntfy topic. SMS is simulated, not a real gateway.
+- Condonation, medical-certificate and university-specific attendance rules are not modeled.
+- Single-department scale tested (~300k rows), not a full-university data warehouse.
 
-- **No live notifications without explicit consent**: Default is dry-run/console only
-- **ATTENDGUARD_SECRET from environment only**: Never stored in config or database
-- **Topics are unguessable**: `attendguard-` + first 16 hex of HMAC-SHA256(secret, student_id)
-- **Phone numbers masked**: By default; optional "Show contact details" in Settings
-- **Offline-first**: Data never leaves the local machine unless explicitly sent via ntfy
+## 🗺️ Roadmap
 
-### Ethical Considerations
-
-- Designed for educational use to identify students needing support
-- Alerts are meant to trigger advisor outreach, not punitive measures
-- Data minimization: only attendance data required; no personal details beyond what's needed for alerts
-- PII protection: phone numbers and topics designed to be unguessable
+- Web dashboard and ERP API connector
+- Email and WhatsApp channels
+- Faculty-wise and subject-wise reports
+- Tamil and other language message templates
 
 ---
 
-## 📄 License
+## 👥 Team
 
-This project is licensed under the **MIT License** - see the [LICENSE] file for details.
+| Name | Role / Module |
+|---|---|
+| `<Member 1>` | Core math and models |
+| `<Member 2>` | Ingestion and validation |
+| `<Member 3>` | Analytics, alerts and state |
+| `<Member 4>` | Notifiers, CLI/GUI and docs |
 
-```
-MIT License
+Built with [opencode](https://opencode.ai) as an agentic development workflow (plan → build → test → document). See `AGENTS.md` and `docs/` for the SDLC artifacts.
 
-Copyright (c) 2026 Red Line Project
+## 📜 License
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
----
-
-## 🐛 Known Limitations
-
-- GUI is greenfield; some features (drag-and-drop, full view navigation) are in development
-- Requires `python3-tk` for GUI; headless servers can use CLI only
-- ntfy notifier requires internet connection and valid server
-- Benchmark goal of <1.5s for 300k rows is achievable on modern hardware
-- macOS GUI may have HiDPI scaling issues (known Tkinter limitation)
-
----
-
-## 🔮 Future Roadmap
-
-See [docs/ROADMAP.md] for the 10-milestone CLI checklist and GUI milestones G1-G10.
-
-*Completed: M1-M8, G1*
-*In Progress: G2-G8*
-*Future: G9-G10 (quality gates, packaging)*
-
----
-
-## 📬 Contact & Support
-
-- **Issues**: [GitHub Issues]
-- **Questions**: Review `docs/AGENTS.md` for agent session guidelines
-- **Documentation**: See `docs/` directory for detailed docs
-
----
-
-*Generated for the Red Line (attendguard) project. See `CHANGELOG.md` for recent changes.*
+`<MIT or as required by your institution>`
